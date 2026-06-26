@@ -1,9 +1,20 @@
 /*
- * ESP32 Single-Lever Morse Keyer — BLE Keyboard Output
- * -----------------------------------------------------
+ * ESP32 Single-Lever Morse Keyer — BLE Keyboard Output (Dual Mode)
+ * ----------------------------------------------------------------
  * Same grounded-ruler paddle keyer as morse_keyer.ino, but instead of printing
  * decoded characters to the serial monitor it types them into a laptop as a
  * real Bluetooth (BLE HID) keyboard. Works in any application.
+ *
+ * Two modes, selected by a hardware jumper (live-switchable):
+ *   NORMAL  (jumper removed)  : decode morse internally, type letters.
+ *   WEBSITE (jumper present)  : for http://morse.halb.it — left contact HOLDS
+ *                               Z, right contact HOLDS X; the website makes the
+ *                               morse timing. Buzzer stays off; LED follows the
+ *                               contact.
+ *
+ * Mode jumper: connect GPIO25 <-> GPIO26 for Website mode; remove for Normal.
+ * (GPIO25 is driven LOW by firmware to serve as the jumper's ground, since no
+ *  spare GND pin was available.)
  *
  * The board is a classic ESP32 (CP2102 UART bridge) with no native USB, so a
  * wired USB keyboard is impossible — BLE HID is the native path.
@@ -57,6 +68,20 @@ static const bool SWAP_PADDLES = false;  // Set true to swap dot/dash sides in S
 
 static const unsigned long DEBOUNCE_MS = 5;   // Contact debounce window
 
+// --- Mode select (hardware jumper) ---------------------------------------
+// No spare GND pin was available, so the jumper uses two GPIOs: one is driven
+// LOW by firmware to act as a ground reference, the other is read with a
+// pull-up. Jumper between them => read pin goes LOW => Website mode.
+static const uint8_t PIN_MODE_GND  = 25;  // driven LOW; acts as ground for jumper
+static const uint8_t PIN_MODE_READ = 26;  // INPUT_PULLUP; LOW (jumpered) = Website
+
+// --- Website mode (morse.halb.it) ----------------------------------------
+// Left/dot contact holds Z, right/dash contact holds X. The website generates
+// the morse timing; we just mirror the contacts as held keys.
+static const char ZX_LEFT_KEY  = 'z';   // dot/left contact -> this key
+static const char ZX_RIGHT_KEY = 'x';   // dash/right contact -> this key
+static const bool SWAP_ZX = false;      // true => left=X, right=Z
+
 // Set to 1 to enable a one-time serial boot banner for debugging. Kept OFF by
 // default: there is NO per-character serial output, so the keying loop stays
 // fast. When 0, Serial is never touched at runtime.
@@ -101,6 +126,15 @@ static void outputOff() {
   digitalWrite(PIN_LED,    LED_ACTIVE_HIGH    ? LOW : HIGH);
 }
 
+// Drive the LED alone (used in Website mode where the buzzer must stay silent).
+static void ledSet(bool on) {
+  digitalWrite(PIN_LED, (on == LED_ACTIVE_HIGH) ? HIGH : LOW);
+}
+
+static void buzzerOff() {
+  digitalWrite(PIN_BUZZER, BUZZER_ACTIVE_HIGH ? LOW : HIGH);
+}
+
 // ===========================================================================
 // 5. Input layer — debounced, active-LOW read of the two contacts
 // ===========================================================================
@@ -114,6 +148,7 @@ struct Contact {
 
 static Contact dotContact;
 static Contact dashContact;
+static Contact modeContact;   // jumper: stable==true (LOW) => Website mode
 
 static void contactInit(Contact &c, uint8_t pin) {
   c.pin          = pin;
@@ -313,6 +348,68 @@ static void updateKeyer(unsigned long now) {
 }
 
 // ===========================================================================
+// 10b. Website mode — hold Z/X to match what morse.halb.it expects
+// ===========================================================================
+
+// True if the jumper selects Website mode (PIN_MODE_READ pulled LOW).
+static bool webMode() { return modeContact.stable; }
+
+// Which physical key each contact maps to, honoring SWAP_ZX.
+static uint8_t leftKey()  { return (uint8_t)(SWAP_ZX ? ZX_RIGHT_KEY : ZX_LEFT_KEY); }
+static uint8_t rightKey() { return (uint8_t)(SWAP_ZX ? ZX_LEFT_KEY  : ZX_RIGHT_KEY); }
+
+// Track which keys we currently hold down so we only send press/release on
+// edges (BLE press() / release() are idempotent but we avoid redundant traffic).
+static bool leftKeyDown  = false;
+static bool rightKeyDown = false;
+
+// Mirror the two contacts as held keyboard keys. The website generates the
+// morse timing; we only press while a contact is touched and release on let-go.
+// Buzzer stays OFF; the LED follows whichever contact is active.
+static void updateWebsiteMode() {
+  bool wantLeft  = dotHeld();
+  bool wantRight = dashHeld();
+  bool connected = bleKeyboard.isConnected();
+
+  if (connected) {
+    if (wantLeft != leftKeyDown) {
+      if (wantLeft) bleKeyboard.press(leftKey());
+      else          bleKeyboard.release(leftKey());
+      leftKeyDown = wantLeft;
+    }
+    if (wantRight != rightKeyDown) {
+      if (wantRight) bleKeyboard.press(rightKey());
+      else           bleKeyboard.release(rightKey());
+      rightKeyDown = wantRight;
+    }
+  }
+
+  buzzerOff();                       // never sound in Website mode
+  ledSet(wantLeft || wantRight);     // LED follows the contact
+}
+
+// ===========================================================================
+// 10c. Mode switching — release everything cleanly when the mode changes
+// ===========================================================================
+
+// Lift any held keys and reset both modes' state so nothing is left stuck when
+// the jumper is plugged or unplugged mid-press.
+static void releaseAll() {
+  // Website-mode held keys.
+  if (leftKeyDown)  { if (bleKeyboard.isConnected()) bleKeyboard.release(leftKey());  leftKeyDown  = false; }
+  if (rightKeyDown) { if (bleKeyboard.isConnected()) bleKeyboard.release(rightKey()); rightKeyDown = false; }
+
+  // Normal-mode keyer/decoder state.
+  keyerState    = KS_IDLE;
+  symbolLen     = 0;
+  symbolBuf[0]  = '\0';
+  letterPending = false;
+  wordSpaceSent = true;
+
+  outputOff();  // buzzer + LED off
+}
+
+// ===========================================================================
 // 11. Boot self-test — beep "OK" so operator confirms buzzer + LED
 // ===========================================================================
 
@@ -357,8 +454,15 @@ void setup() {
   pinMode(PIN_LED,    OUTPUT);
   outputOff();
 
+  // Mode jumper: PIN_MODE_GND driven LOW acts as ground; PIN_MODE_READ uses the
+  // internal pull-up. Jumpering them together pulls PIN_MODE_READ LOW.
+  pinMode(PIN_MODE_GND, OUTPUT);
+  digitalWrite(PIN_MODE_GND, LOW);
+  pinMode(PIN_MODE_READ, INPUT_PULLUP);
+
   contactInit(dotContact,  PIN_DOT);
   contactInit(dashContact, PIN_DASH);
+  contactInit(modeContact, PIN_MODE_READ);
 
   bleKeyboard.begin();
 
@@ -368,11 +472,25 @@ void setup() {
 }
 
 void loop() {
+  static bool prevWebMode = false;  // detect mode transitions
   unsigned long now = millis();
 
+  // Always update debounced inputs (paddle contacts + mode jumper).
   contactUpdate(dotContact,  now);
   contactUpdate(dashContact, now);
+  contactUpdate(modeContact, now);
 
-  updateKeyer(now);
-  updateDecoderGaps(now);
+  // On a mode change, release everything so no key/element is left stuck.
+  bool web = webMode();
+  if (web != prevWebMode) {
+    releaseAll();
+    prevWebMode = web;
+  }
+
+  if (web) {
+    updateWebsiteMode();
+  } else {
+    updateKeyer(now);
+    updateDecoderGaps(now);
+  }
 }
